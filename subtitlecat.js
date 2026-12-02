@@ -106,25 +106,12 @@ const subtitleSource = {
         const title = String((hint && hint.title) || "").trim();
         const code = this.code(hint);
 
-        if (!title && !code) {
-            throw new SubtitleError("noResults", "影片名稱是空白");
+        // 只搜有番號的影片；抽不到番號就不送請求。
+        if (!code) {
+            throw new SubtitleError("noResults", "影片名稱沒有番號（如 OFJE-673）");
         }
 
-        let query;
-
-        if (code) {
-            // 番號本身已夠精確，年份與季集對它沒有意義。
-            query = code;
-        } else {
-            query = title;
-
-            if (hint.year) query += " " + hint.year;
-
-            if (hint.season != null && hint.episode != null) {
-                query += " S" + String(hint.season).padStart(2, "0");
-                query += "E" + String(hint.episode).padStart(2, "0");
-            }
-        }
+        const query = code;
 
         const searchURL =
             this.base + "/index.php?search=" + encodeURIComponent(query);
