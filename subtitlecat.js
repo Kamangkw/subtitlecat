@@ -88,20 +88,42 @@ const subtitleSource = {
         return html;
     },
 
+    // 番號：三個或四個英文字母 + 連字號 + 數字（OFJE-673、SNOS-258）。
+    // 先睇檔名（影片名常只有中文，番號在檔名），再睇影片名；兩者都沒有就回空字串。
+    code: function (hint) {
+        const names = [hint && hint.fileName, hint && hint.title];
+
+        for (const name of names) {
+            const m = String(name || "").match(/\b([A-Za-z]{3,4})-(\d{3,5})\b/);
+
+            if (m) return (m[1] + "-" + m[2]).toUpperCase();
+        }
+
+        return "";
+    },
+
     search: async function (hint, context) {
         const title = String((hint && hint.title) || "").trim();
+        const code = this.code(hint);
 
-        if (!title) {
+        if (!title && !code) {
             throw new SubtitleError("noResults", "影片名稱是空白");
         }
 
-        let query = title;
+        let query;
 
-        if (hint.year) query += " " + hint.year;
+        if (code) {
+            // 番號本身已夠精確，年份與季集對它沒有意義。
+            query = code;
+        } else {
+            query = title;
 
-        if (hint.season != null && hint.episode != null) {
-            query += " S" + String(hint.season).padStart(2, "0");
-            query += "E" + String(hint.episode).padStart(2, "0");
+            if (hint.year) query += " " + hint.year;
+
+            if (hint.season != null && hint.episode != null) {
+                query += " S" + String(hint.season).padStart(2, "0");
+                query += "E" + String(hint.episode).padStart(2, "0");
+            }
         }
 
         const searchURL =
