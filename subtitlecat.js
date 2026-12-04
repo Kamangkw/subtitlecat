@@ -88,13 +88,13 @@ const subtitleSource = {
         return html;
     },
 
-    // 番號：三個或四個英文字母 + 連字號 + 數字（OFJE-673、SNOS-258）。
+    // 番號：兩個至四個英文字母 + 連字號 + 數字（AB-123、OFJE-673、SNOS-258）。
     // 先睇檔名（影片名常只有中文，番號在檔名），再睇影片名；兩者都沒有就回空字串。
     code: function (hint) {
         const names = [hint && hint.fileName, hint && hint.title];
 
         for (const name of names) {
-            const m = String(name || "").match(/\b([A-Za-z]{3,4})-(\d{3,5})\b/);
+            const m = String(name || "").match(/\b([A-Za-z]{2,4})-(\d{3,5})\b/);
 
             if (m) return (m[1] + "-" + m[2]).toUpperCase();
         }
