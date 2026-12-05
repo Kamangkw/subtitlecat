@@ -3,7 +3,7 @@ const subtitleSource = {
     schema: 1,
     id: "thunder",
     name: "Thunder 迅雷",
-    version: "1.2.0",
+    version: "1.3.0",
     minimumHost: 1,
     domains: [
       "api-shoulei-ssl.xunlei.com",
@@ -230,6 +230,17 @@ const subtitleSource = {
     return loose.test(text);
   },
 
+  // 結果名有冇任何一種集數標記(SxxExx、1x02、EP02、第2集、[02])。
+  // 同 matchesEpisode 唔同:呢個只問「有冇」,唔問「對唔對」。
+  // 用途係分辨「劇集結果」同「完全冇集數的電影結果」,唔可以太寬鬆,
+  // 否則電影檔名會被誤判成錯集而剔走。[02] 只認 1-2 位數字,避免 [720] / [1080] 這類畫質。
+  EPISODE_MARK:
+    /\bS\d{1,2}[ ._-]*E\d{1,3}\b|\b\d{1,2}x\d{1,3}\b|\bEP?(?:[ ._-])?\d{1,3}(?!\d)|第\s*\d{1,3}\s*[集期话話]|\[\d{1,2}\]/i,
+
+  hasEpisodeMark: function (name) {
+    return this.EPISODE_MARK.test(String(name == null ? "" : name));
+  },
+
   // 從一段名字(本地檔名,或 API 回的 name / simple_name)抽出英文/羅馬字片名。
   // 只用字串本身有的字,不自行幻想別名;年份、集數碼(S01E01 / 1x02)、
   // 畫質/來源標籤都算片名結束。API 偶爾回 URI 編碼過的名字,先解回原文。
@@ -356,29 +367,24 @@ const subtitleSource = {
     return "";
   },
 
-  // 一個 query 的完整流程:請求 -> 格式/相關度/集數過濾 -> 去重 -> 排序。
-  // 同時回傳 API 的原始 list:退搜要由它抽英文名,重用同一次回應,不重複打網絡。
-  runQuery: async function (query, opts) {
-    const url = this.api + "?name=" + encodeURIComponent(query);
-    const json = await this.getJSON(url);
+  // 由 API 的原始 list 套用 格式/相關度/集數 過濾 -> 去重 -> 集數正確在前。
+  // 抽出來獨立成一個 sync function:同一份 list 可以用唔同 tokens 再過濾一次,
+  // 唔需要為第二次過濾再打一次網絡(query 預算係硬上限 2)。
+  //
+  // opts.relaxEpisode(預設 false):
+  //   正常劇集搜尋時,冇集數標記的結果要剔(唔可以混入電影字幕)。
+  //   只有「帶集數的第一條 query 失敗、改用去集數 query」時才放寬:
+  //   冇任何集數標記的結果保留(當它是電影字幕),但排在「集數正確」的結果之後。
+  filterList: function (list, opts) {
+    const tokens = (opts && opts.tokens) || [];
+    const year = !opts || opts.year === null || opts.year === undefined ? null : opts.year;
+    const hasEp = !!(opts && opts.hasEp);
+    const relax = !!(opts && opts.relaxEpisode);
+    const season = opts ? opts.season : null;
+    const episode = opts ? opts.episode : null;
 
-    if (!json || !Array.isArray(json.data)) {
-      throw new SubtitleError(
-        "failed",
-        "迅雷 API 回應格式不符(找不到 data 陣列)| code=" +
-          (json && json.code) + " | 開頭:" +
-          this.clean(JSON.stringify(json) || "").slice(0, 100)
-      );
-    }
-
-    const list = json.data;
-    const tokens = opts.tokens || [];
-    const year = opts.year === null || opts.year === undefined ? null : opts.year;
-    const hasEp = !!opts.hasEp;
-    const season = opts.season;
-    const episode = opts.episode;
-
-    const results = [];
+    const results = [];   // 集數正確(或者冇集數要求)
+    const relaxed = [];   // relaxEpisode 模式下,完全冇集數標記的結果(排在 results 之後)
     const seen = {};
 
     for (let i = 0; i < list.length; i++) {
@@ -400,13 +406,24 @@ const subtitleSource = {
       // 相關度:片名每個字詞都要出現在檔名裡
       if (tokens.length && !this.relevant(name, tokens, year)) continue;
 
-      // 集數:有 season + episode 時,檔名必須帶對應集數
-      if (hasEp && !this.matchesEpisode(name, season, episode)) continue;
+      // 集數:有 season + episode 時,檔名要帶對應集數。
+      // relaxEpisode 模式下,完全冇集數標記的結果當電影字幕保留,但排在後面。
+      let isRelaxed = false;
+
+      if (hasEp) {
+        if (this.matchesEpisode(name, season, episode)) {
+          // 集數正確,正常保留
+        } else if (relax && !this.hasEpisodeMark(name)) {
+          isRelaxed = true;
+        } else {
+          continue;
+        }
+      }
 
       if (seen[link]) continue;
       seen[link] = true;
 
-      results.push({
+      const entry = {
         id: String(link),
         title: name,
         language: this.langCode(it.languages, name, it.simple_name),
@@ -416,10 +433,33 @@ const subtitleSource = {
         season: hasEp ? season : null,
         episode: hasEp ? episode : null,
         url: String(link)
-      });
+      };
+
+      if (isRelaxed) relaxed.push(entry);
+      else results.push(entry);
     }
 
-    return { results: results, list: list };
+    return results.concat(relaxed);
+  },
+
+  // 一個 query 的完整流程:請求 -> filterList。
+  // 同時回傳 API 的原始 list:退搜要由它抽英文名,重用同一次回應,不重複打網絡。
+  runQuery: async function (query, opts) {
+    const url = this.api + "?name=" + encodeURIComponent(query);
+    const json = await this.getJSON(url);
+
+    if (!json || !Array.isArray(json.data)) {
+      throw new SubtitleError(
+        "failed",
+        "迅雷 API 回應格式不符(找不到 data 陣列)| code=" +
+          (json && json.code) + " | 開頭:" +
+          this.clean(JSON.stringify(json) || "").slice(0, 100)
+      );
+    }
+
+    const list = json.data;
+
+    return { results: this.filterList(list, opts), list: list };
   },
 
   mergeResults: function (primary, secondary) {
@@ -482,32 +522,79 @@ const subtitleSource = {
     let usedQuery = "";
 
     if (thin && queries < MAX_QUERIES) {
-      // 第一條退搜:檔名裡的英文名(手機/桌面 hint 才有 fileName)。
-      let english = this.englishFromFileName(hint.fileName, title);
-
-      // 第三條退搜路徑:TV 的 hint 沒有 fileName,而中文片名又被相關度過濾剔光。
-      // 這時改用 API 自己回的原始 list 抽英文名 —— API 明明回了 32 條英文檔名。
-      if (!english) english = this.englishFromList(firstList, title);
-
-      if (english) {
-        const altOpts = {
-          tokens: this.tokensOf(english),
+      if (hasEp) {
+        // 電影被帶上集數時(hint 有 season/episode,但實際上是電影):
+        // 打 `name=<片名> SxxExx` 迅雷幾乎冇料到,而且集數過濾會把電影字幕全剔走。
+        // 第二條 query 用同一個片名、去掉集數,並放寬集數過濾 —— 冇集數標記的結果當電影字幕保留。
+        // 集數退搜優先於英文退搜:TV 冇 fileName,只有這條路救得到。
+        const movieOpts = {
+          tokens: this.tokensOf(title),
           year: year,
           hasEp: hasEp,
           season: season,
-          episode: episode
+          episode: episode,
+          relaxEpisode: true
         };
 
         queries++;
         try {
-          const alt = await this.runQuery(
-            this.buildQuery(english, hasEp ? season : null, hasEp ? episode : null),
-            altOpts
-          );
-          usedQuery = english;
-          if (alt.results.length) results = this.mergeResults(alt.results, results);
+          // 同一個片名、去掉集數(唔帶 SxxExx)。
+          const alt = await this.runQuery(title, movieOpts);
+          let altResults = alt.results;
+
+          // 迅雷對中文片名回的多是英文檔名。TV 的 hint 冇 fileName,
+          // 中文 tokens 會把這些結果全部剔走 —— 用同一份已拿到的 list 換成英文 tokens
+          // 再過濾一次,唔需要第三個請求(query 仍然係 2)。
+          let english = this.englishFromFileName(hint.fileName, title);
+          if (!english) english = this.englishFromList(alt.list, title);
+
+          if (english) {
+            usedQuery = english;
+
+            const extra = this.filterList(alt.list, {
+              tokens: this.tokensOf(english),
+              year: year,
+              hasEp: hasEp,
+              season: season,
+              episode: episode,
+              relaxEpisode: true
+            });
+
+            altResults = this.mergeResults(extra, altResults);
+          }
+
+          if (altResults.length) results = this.mergeResults(altResults, results);
         } catch (e) {
           if (!firstError) firstError = e;
+        }
+      } else {
+        // 第一條退搜:檔名裡的英文名(手機/桌面 hint 才有 fileName)。
+        let english = this.englishFromFileName(hint.fileName, title);
+
+        // 第三條退搜路徑:TV 的 hint 沒有 fileName,而中文片名又被相關度過濾剔光。
+        // 這時改用 API 自己回的原始 list 抽英文名 —— API 明明回了 32 條英文檔名。
+        if (!english) english = this.englishFromList(firstList, title);
+
+        if (english) {
+          const altOpts = {
+            tokens: this.tokensOf(english),
+            year: year,
+            hasEp: hasEp,
+            season: season,
+            episode: episode
+          };
+
+          queries++;
+          try {
+            const alt = await this.runQuery(
+              this.buildQuery(english, hasEp ? season : null, hasEp ? episode : null),
+              altOpts
+            );
+            usedQuery = english;
+            if (alt.results.length) results = this.mergeResults(alt.results, results);
+          } catch (e) {
+            if (!firstError) firstError = e;
+          }
         }
       }
     }
@@ -521,13 +608,21 @@ const subtitleSource = {
       );
     }
 
-    // 中文字幕優先,同分保持原順序(原順序是 API 的相關度)
+    // 排序:集數正確的結果一定排在有「冇集數標記的放寬結果」之前;
+    // 同組內中文字幕優先,同分保持原順序(原順序是 API 的相關度 + 退搜的優先次序)。
     const order = results.map(function (r, i) {
       return { r: r, i: i };
     });
 
+    const self = this;
+
+    const epOk = function (c) {
+      if (!hasEp) return 0;
+      return self.matchesEpisode(c.title, season, episode) ? 0 : 1;
+    };
+
     order.sort(function (a, b) {
-      return rank(a.r) - rank(b.r) || a.i - b.i;
+      return epOk(a.r) - epOk(b.r) || rank(a.r) - rank(b.r) || a.i - b.i;
     });
 
     function rank(c) {
