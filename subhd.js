@@ -3,7 +3,7 @@ const subtitleSource = {
     schema: 1,
     id: "thunder",
     name: "Thunder 迅雷",
-    version: "1.3.0",
+    version: "1.4.0",
     minimumHost: 1,
     domains: [
       "api-shoulei-ssl.xunlei.com",
@@ -161,6 +161,294 @@ const subtitleSource = {
     if (nameMark) return nameMark;
 
     return "zh";
+  },
+
+  // ---- 短名 ----
+  // app 只會顯示 candidate.title,下面一行是「語言 · 來源 · 格式」,
+  // 所以由 subhd.js 自己把原始的長檔名整理成「片名 年份 集數 語言」。
+  // 原始 name 仍然保留喺 entry.rawName,相關度/集數/排序照舊用原始 name 判斷。
+
+  // 技術詞/來源/音軌:見到就代表片名已經結束,亦唔會出現在短名。
+  // (max / dv / hd 這類太似片名的單字唔列入,佢哋多數排在年份之後,一樣會被略過。)
+  TECH_WORD:
+    /^(?:\d{3,4}[pi]|4k|uhd|web|webrip|web-?dl|webdl|blu-?ray|bluray|bdrip|brrip|bdremux|hdtv|dvdrip|remux|x26[45]|h\.?26[45]|hevc|avc|10bits?|8bits?|hdr10|hdr|dolby|sdr|aac|ac3|ddp\d*|dd5|dts|truehd|atmos|flac|amzn|nf|hmax|dsnp|repack|proper|internal|mkv|mp4|ts|hdcam|cam|hd-?rip|hdrip|rip|dl)$/i,
+
+  // 單一語言標記詞(檔名尾綴常見)。
+  isLangWord: function (w) {
+    return /^(?:chs|cht|chi|eng|english|en|zh(?:[-_](?:cn|sg|tw|hk|hans|hant))?|hans|hant|sc|tc|简|简中|简体|繁體|繁体|繁中|繁|中字|中英|双语|雙語|双字|雙字|国语|國語|粤语|粵語|subs?|sdh|cc)$/i.test(
+      String(w == null ? "" : w)
+    );
+  },
+
+  // 明確的中文/雙語語言標記:任何位置見到都代表片名已經結束,唔會當片名。
+  STRONG_LANG_WORD:
+    /^(?:chs|cht|chi|sc|tc|hans|hant|zh(?:[-_](?:cn|sg|tw|hk|hans|hant))?|简|簡|简中|简體|简体|繁中|繁體|繁体|繁|中字|中英|双语|雙語|双字|雙字|国语|國語|粤语|粵語|subs?|sdh|cc)$/i,
+
+  isStrongLangToken: function (p) {
+    const words = String(p == null ? "" : p)
+      .split(/[-&+]+/)
+      .filter(function (w) {
+        return !!w;
+      });
+    if (!words.length) return false;
+    for (let i = 0; i < words.length; i++) {
+      if (this.STRONG_LANG_WORD.test(words[i])) return true;
+    }
+    return false;
+  },
+
+  isJunkWord: function (w) {
+    const k = String(w == null ? "" : w)
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+    return !!this.JUNK_WORDS[k];
+  },
+
+  // 一個 token(可能帶 -)分類成 title / tech / lang / junk。
+  // Eng-Subs、WEB-DL 這種用 - 連住嘅複合詞要逐段判斷。
+  tokenKind: function (p) {
+    const words = String(p == null ? "" : p)
+      .split(/[-&+]+/)
+      .filter(function (w) {
+        return !!w;
+      });
+
+    if (!words.length) return "junk";
+
+    let tech = 0;
+    let lang = 0;
+    let other = 0;
+
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      // 先判語言:cht/chs/eng 這些字同時在 JUNK_WORDS,唔可以先當垃圾,
+      // 否則檔名開頭的 CHT-ENG 會被當成技術詞,連片名一齊被切走。
+      if (this.isLangWord(w)) lang++;
+      else if (this.isJunkWord(w) || this.TECH_WORD.test(w)) tech++;
+      else other++;
+    }
+
+    if (other > 0) return "title";
+    if (lang > 0 && tech === 0) return "lang";
+    if (tech > 0 && lang === 0) return "tech";
+    return "tech";
+  },
+
+  // 年份 token:4 位數字開頭(2023、2023-zh-CN)。
+  isYearToken: function (p) {
+    return !!(p && /^(?:19|20)\d{2}(?:\b|$)/.test(p));
+  },
+
+  // 集數 token:S01E01 / S01 / E01 / EP02 / 1x02 / 第2集 / [02]。
+  isEpisodeToken: function (p) {
+    return !!(p && /^(?:S\d{1,2}[ ._-]?E\d{1,3}|S\d{1,2}|E\d{1,3}|EP?[ ._-]?\d{1,3}|\d{1,2}x\d{1,3}|第[0-9一二三四五六七八九十百]{1,4}[集期话話]|\[\d{1,2}\])$/i.test(p));
+  },
+
+  // 網站/壓製組前綴,睇落似就唔要:[zmk.pw]、【YTS】、@someone、www.xxx.com。
+  looksLikeSite: function (s) {
+    const t = this.clean(s);
+    if (!t) return false;
+
+    if (/\.(?:com|net|org|pw|gg|bz|tv|cc|me|info|xyz|top|vip|cn|io|la|ws)\b/i.test(t)) {
+      return true;
+    }
+    if (/^www\b/i.test(t)) return true;
+
+    const words = t.split(/[^A-Za-z0-9]+/).filter(function (w) {
+      return !!w;
+    });
+    if (!words.length) return false;
+
+    for (let i = 0; i < words.length; i++) {
+      if (!this.isJunkWord(words[i])) return false;
+    }
+    return true;
+  },
+
+  stripPrefixJunk: function (s) {
+    let out = this.clean(s);
+
+    for (let guard = 0; guard < 4; guard++) {
+      let m = out.match(/^[\[【(（]([^\]】)）]{0,50})[\]】)）]\s*([-_]?\s*)?/);
+      if (m && this.looksLikeSite(m[1])) {
+        out = out.slice(m[0].length);
+        continue;
+      }
+
+      m = out.match(/^@[A-Za-z0-9_.\-]{1,50}\s+([-_]?\s*)?/);
+      if (m) {
+        out = out.slice(m[0].length);
+        continue;
+      }
+
+      m = out.match(/^(?:https?:\/\/)?(?:www\.)?[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+\.(?:com|net|org|pw|gg|bz|tv|cc|me|info|xyz|top|vip|cn|io|la|ws)\s*[-_ ]*/i);
+      if (m) {
+        out = out.slice(m[0].length);
+        continue;
+      }
+
+      break;
+    }
+
+    return this.clean(out);
+  },
+
+  // URL 編碼:連續 decode 最多 2 次(應對 double-encoded);解唔到就用原名。
+  decodeName: function (raw) {
+    let out = String(raw == null ? "" : raw);
+
+    for (let i = 0; i < 2; i++) {
+      if (!/%[0-9A-Fa-f]{2}/.test(out)) break;
+
+      const before = out;
+      try {
+        out = decodeURIComponent(out);
+      } catch (e) {
+        out = before;
+        break;
+      }
+
+      if (out === before) break;
+    }
+
+    return out;
+  },
+
+  // 顯示用短名。languages / name / simpleName 只用嚟決定語言標籤(沿用 langCode)。
+  displayTitle: function (name, languages, simpleName) {
+    const raw = String(name == null ? "" : name);
+    const decoded = this.decodeName(raw);
+
+    // 1) 去副檔名  2) 去網站/壓製組前綴  3) . 和 _ 變空格
+    const stem = this.clean(decoded.replace(/\s*\.(?:srt|ass|ssa|vtt|sub)\s*$/i, ""));
+    const base = this.clean(
+      this.stripPrefixJunk(stem)
+        .replace(/[._]+/g, " ")
+        .replace(/[【】\[\]()（）{}<>]/g, " ")
+    );
+
+    const fallback = this.clean(base).slice(0, 60);
+
+    if (!base) {
+      const justDecoded = this.clean(decoded).slice(0, 60);
+      return justDecoded || raw.slice(0, 60);
+    }
+
+    const parts = base.split(/\s+/).filter(function (p) {
+      return !!p;
+    });
+
+    const titleWords = [];
+    let year = "";
+    let ep = "";
+    let ended = false;
+
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+
+      if (this.isYearToken(p)) {
+        if (!year) year = p.slice(0, 4);
+        ended = true;
+        continue;
+      }
+
+      if (this.isEpisodeToken(p)) {
+        if (!ep) {
+          // S01 + E01 分開兩個 token 時合併。
+          const s = p.match(/^S(\d{1,2})$/i);
+          const nxt = parts[i + 1];
+          const em = nxt && nxt.match(/^E(\d{1,3})$/i);
+
+          if (s && em) {
+            ep = "S" + this.pad2(s[1]) + "E" + this.pad2(em[1]);
+            i++;
+          } else if (/^S\d{1,2}/i.test(p)) {
+            const m = p.match(/^S(\d{1,2})[ ._-]?E(\d{1,3})$/i);
+            ep = m ? "S" + this.pad2(m[1]) + "E" + this.pad2(m[2]) : p.toUpperCase();
+          } else if (/^\d{1,2}x\d{1,3}$/i.test(p)) {
+            ep = p;
+          } else if (/^EP?[ ._-]?\d{1,3}$/i.test(p)) {
+            const m = p.match(/^EP?[ ._-]?(\d{1,3})$/i);
+            ep = "EP" + this.pad2(m[1]);
+          } else {
+            ep = p;
+          }
+        }
+        ended = true;
+        continue;
+      }
+
+      const kind = this.tokenKind(p);
+
+      if (kind === "tech") {
+        ended = true;
+        continue;
+      }
+
+      if (kind === "lang") {
+        // 語言標記通常係尾綴;但片名本身可能含英文詞(The English Patient)。
+        // 未有年份/畫質/明確中文標記之前,普通英文字(English、Chinese)保留做片名;
+        // 明確中文標記(chs/繁体/中字…)或者片名已結束之後就一律當語言標記略過。
+        const strong = this.isStrongLangToken(p);
+
+        if (!ended && !strong && !this.isJunkWord(p)) {
+          titleWords.push(p);
+          continue;
+        }
+
+        // 排喺片名最前面嘅語言標記(CHT-ENG.xxx、简体.xxx)係前綴,略過但唔當片名已結束;
+        // 片名之後出現嘅先係真正的尾綴。
+        if (!ended && !titleWords.length) continue;
+
+        ended = true;
+        continue;
+      }
+
+      if (kind === "junk") continue;
+
+      if (!ended) {
+        const w = p.replace(/^[~+|\\/,;:'"!?@#$%^*=<]+|[~+|\\/,;:'"!?@#$%^*=>]+$/g, "");
+        if (w) titleWords.push(w);
+      }
+    }
+
+    // 去標題尾部的壓製組/站名:Movie-GROUP(全大寫或數字尾綴)、JUNK 字。
+    let guard = 0;
+    while (titleWords.length > 1 && guard++ < 4) {
+      const last = titleWords[titleWords.length - 1];
+      const g = last.match(/^.+-(.+)$/);
+      if (this.isJunkWord(last) || (g && /^[A-Z0-9]{2,}$/.test(g[1]))) {
+        titleWords.pop();
+        continue;
+      }
+      break;
+    }
+
+    while (titleWords.length > 1 && this.isJunkWord(titleWords[0])) titleWords.shift();
+
+    const titleText = this.clean(titleWords.join(" "));
+
+    if (!titleText) return fallback;
+
+    let code = this.langCode(languages, name, simpleName);
+
+    // langCode 的「en」也可能是中英雙語檔(例如尾綴 .zh-en):檔名尾有明確 zh 標記就當中文顯示。
+    // 只在顯示層調整,entry.language 同排序仍然用 langCode 的原結果。
+    if (code === "en") {
+      const tail = this.langSuffix(name) + " " + this.langSuffix(simpleName);
+      if (/\bzh(?:[-_](?:cn|sg|hans))?\b|\bchs\b|\bcht\b|简|繁|中字|中英/i.test(tail)) {
+        code = /\bcht\b|繁/i.test(tail) ? "zh-TW" : "zh-Hans";
+      }
+    }
+
+    let langLabel = "";
+    if (code === "zh-Hans") langLabel = "简";
+    else if (code === "zh-TW") langLabel = "繁";
+    else if (code === "en") langLabel = "EN";
+
+    return this.clean([titleText, year, ep, langLabel].filter(function (x) {
+      return !!x;
+    }).join(" ")).slice(0, 100);
   },
 
   buildQuery: function (title, season, episode) {
@@ -425,7 +713,8 @@ const subtitleSource = {
 
       const entry = {
         id: String(link),
-        title: name,
+        title: this.displayTitle(name, it.languages, it.simple_name),
+        rawName: name,
         language: this.langCode(it.languages, name, it.simple_name),
         format: ext,
         forced: false,
