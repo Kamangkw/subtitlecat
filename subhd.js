@@ -175,14 +175,45 @@ const subtitleSource = {
 
   // 單一語言標記詞(檔名尾綴常見)。
   isLangWord: function (w) {
-    return /^(?:chs|cht|chi|eng|english|en|zh(?:[-_](?:cn|sg|tw|hk|hans|hant))?|hans|hant|sc|tc|简|简中|简体|繁體|繁体|繁中|繁|中字|中英|双语|雙語|双字|雙字|国语|國語|粤语|粵語|subs?|sdh|cc)$/i.test(
+    return /^(?:chs|cht|chi|eng|english|en|zh(?:[-_](?:cn|sg|tw|hk|hans|hant))?|hans|hant|sc|tc|简|简中|简体|简英双语|简英雙語|繁体|繁體|繁中|繁体中文|繁體中文|繁英双语|繁英雙語|繁|中字|中英|双语|雙語|双字|雙字|国语|國語|粤语|粵語|subs?|sdh|cc)$/i.test(
       String(w == null ? "" : w)
     );
   },
 
-  // 明確的中文/雙語語言標記:任何位置見到都代表片名已經結束,唔會當片名。
+  // 明確的中文/雙語語言標記:片名之後見到就代表片名已經結束;開頭見到就當前綴略過。
+  // 中文標記亦可以出現在片名中間(「奥本海默【简英双语】Oppenheimer」),唔會切斷片名。
   STRONG_LANG_WORD:
-    /^(?:chs|cht|chi|sc|tc|hans|hant|zh(?:[-_](?:cn|sg|tw|hk|hans|hant))?|简|簡|简中|简體|简体|繁中|繁體|繁体|繁|中字|中英|双语|雙語|双字|雙字|国语|國語|粤语|粵語|subs?|sdh|cc)$/i,
+    /^(?:chs|cht|chi|sc|tc|hans|hant|zh(?:[-_](?:cn|sg|tw|hk|hans|hant))?|简|簡|简中|简體|简体|简英双语|简英雙語|繁英双语|繁英雙語|简英|繁中|繁體|繁体|繁|繁英|中字|中英|双语|雙語|双字|雙字|国语|國語|粤语|粵語|中英双字|中英雙字)$/i,
+
+  // 語言標記裡面出現 CJK 字(简英双语、中英双字、外挂中英字幕):可以出現在片名中間。
+  isCjkLangToken: function (p) {
+    return /[㐀-鿿]/.test(String(p == null ? "" : p)) && this.isLangWord(p.split(/[-&+]+/)[0]);
+  },
+
+  // 拼音/ady 這類是 ad 廣告詞,唔當片名。
+  AD_WORD:
+    /^(?:pinyin|piny|ady|ad|ads|plug|广告|廣告|推广|推廣|字幕組|字幕组|字幕社|字幕屋)f?$/i,
+
+  isAdWord: function (w) {
+    const t = String(w == null ? "" : w).replace(/[^A-Za-z㐀-鿿]/g, "");
+    return !!t && this.AD_WORD.test(t);
+  },
+
+  // 廣告/字幕組文字:出現就直接抽走,唔理位置(【SubCN字幕组 超越官翻！】、Pinyin、Zoom)。
+  stripAdText: function (s) {
+    return this.clean(
+      String(s == null ? "" : s)
+        .replace(/pinyin/gi, " ")
+        .replace(/zoom/gi, " ")
+        .replace(/(?:中英)?(?:双字|雙字|中字)/g, " ")
+        .replace(/字幕组|字幕組|字幕社|字幕屋/g, " ")
+        .replace(/超越官翻[！!]?/g, " ")
+        .replace(/特效字幕|全特效|臻享|精翻|自研|翻译AI大模型|大模型翻译|大模型|美剧|表现|翻译/g, " ")
+        .replace(/字幕/g, " ")
+        .replace(/推荐|推薦|首发|首發/g, " ")
+        .replace(/[！!。]+/g, " ")
+    );
+  },
 
   isStrongLangToken: function (p) {
     const words = String(p == null ? "" : p)
@@ -223,7 +254,7 @@ const subtitleSource = {
       const w = words[i];
       // 先判語言:cht/chs/eng 這些字同時在 JUNK_WORDS,唔可以先當垃圾,
       // 否則檔名開頭的 CHT-ENG 會被當成技術詞,連片名一齊被切走。
-      if (this.isLangWord(w)) lang++;
+      if (this.isLangWord(w) || this.isAdWord(w)) lang++;
       else if (this.isJunkWord(w) || this.TECH_WORD.test(w)) tech++;
       else other++;
     }
@@ -232,6 +263,28 @@ const subtitleSource = {
     if (lang > 0 && tech === 0) return "lang";
     if (tech > 0 && lang === 0) return "tech";
     return "tech";
+  },
+
+  // 迅雷 API 的隨機 session id:大小寫+數字混雜,7 個字以上(VP7HE / funDLSxUFTJA1)。
+  // 純大寫的片名(OPPENHEIMER)或者普通英文字都唔會有大小寫混雜。
+  isSessionId: function (p) {
+    const t = String(p == null ? "" : p);
+    if (!/^[A-Za-z0-9]{7,}$/.test(t)) return false;
+    if (!(/[a-z]/.test(t) && /[A-Z]/.test(t) && /\d/.test(t))) return false;
+    return !/^(?:[A-Z][a-z]+)+$/.test(t);
+  },
+
+  // 「似 id」的 token:英數混合含有數字,4 個字以上(VP7HE、LGkj6g5jilCiZhniMXA1)。
+  // 單獨一個唔夠證據去刪(Se7en 這種真片名),連續兩個先當係迅雷的 session id。
+  isIdLike: function (p) {
+    const t = String(p == null ? "" : p);
+    if (!/^[A-Za-z0-9]{4,}$/.test(t)) return false;
+    if (!/[A-Za-z]/.test(t)) return false; // 純數字(年份)唔算 id
+    // 全大寫加數字(VP7HE、N4B1L):真片名極少這樣寫,而技術詞(HEVC、H264)已另行判斷。
+    if (/^[A-Z0-9]+$/.test(t)) return true;
+    if (/\d/.test(t)) return true;
+    // 冇母音又大小寫夾雜的短串(HVzHhb)同樣唔似真字。
+    return /[a-z]/.test(t) && /[A-Z]/.test(t) && !/[aeiouy]/i.test(t);
   },
 
   // 年份 token:4 位數字開頭(2023、2023-zh-CN)。
@@ -265,12 +318,46 @@ const subtitleSource = {
     return true;
   },
 
+  // 一段文字有冇「真片名字」:中文字,或者非語言/非技術的英文字。
+  // 用嚟決定一個 [] 標記係壓製組/廣告(【SubCN字幕组 超越官翻！】、CHS-ENG)
+  // 定係真片名的一部分(【繁】Oppenheimer 這種標記反而冇真片名)。
+  hasTitleWord: function (s) {
+    const words = String(s == null ? "" : s).split(/[^A-Za-z0-9㐀-鿿]+/);
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      if (!w) continue;
+      if (/[㐀-鿿]/.test(w)) {
+        if (!this.isJunkWord(w) && !this.STRONG_LANG_WORD.test(w)) return true;
+        continue;
+      }
+      if (this.isLangWord(w) || this.isJunkWord(w) || this.TECH_WORD.test(w)) continue;
+      if (w.length >= 2) return true;
+    }
+    return false;
+  },
+
+  // 壓製組/字幕組標記(【SubCN字幕组】、[IAMX版]):係組名,唔係片名。
+  GROUP_TAG:
+    /字幕|字幕组|字幕組|组|組|官翻|版|压制|壓制|发布|發佈|^(?:sub|team|group|cn|tw|hk|bt|pt)[a-z0-9]*$/i,
+
+  looksLikeGroupTag: function (s) {
+    return this.GROUP_TAG.test(this.clean(s));
+  },
+
   stripPrefixJunk: function (s) {
     let out = this.clean(s);
 
-    for (let guard = 0; guard < 4; guard++) {
-      let m = out.match(/^[\[【(（]([^\]】)）]{0,50})[\]】)）]\s*([-_]?\s*)?/);
-      if (m && this.looksLikeSite(m[1])) {
+    for (let guard = 0; guard < 10; guard++) {
+      // 開頭連續的隨機 session id(VP7HE_HVzHhb_funDLSxUFTJA1_…):迅雷 API 的前綴雜訊。
+      // 可能分成幾個 token(VP7HE / HVzHhb / …),逐個去。
+      let m = out.match(/^[A-Za-z0-9]{6,}[ ._-]+(?=[^ ])/);
+      if (m && this.isSessionId(m[0].replace(/[ ._-]+$/, ""))) {
+        out = out.slice(m[0].length);
+        continue;
+      }
+
+      m = out.match(/^[\[【(（]([^\]】)）]{0,80})[\]】)）]\s*([-_]?\s*)?/);
+      if (m && (this.looksLikeSite(m[1]) || this.looksLikeGroupTag(m[1]))) {
         out = out.slice(m[0].length);
         continue;
       }
@@ -314,17 +401,32 @@ const subtitleSource = {
     return out;
   },
 
+  // 由檔名尾綴判斷顯示用的中文語言標籤:繁體優先。只在 langCode 給唔到明確答案時用,
+  // entry.language 同排序仍然用 langCode 的結果。
+  displayLangFromTail: function (tail) {
+    const s = String(tail == null ? "" : tail);
+    if (/繁|繁体|繁體|繁体字|\bcht\b|\btc\b|\bbig5\b|\bhant\b|\bhk\b|zh[ ._-]?(?:tw|hk)/i.test(s)) return "繁";
+    if (/简|簡|简体|簡體|\bchs\b|\bsc\b|\bhans\b|zh[ ._-]?(?:cn|sg)|\bzh(?![a-z])/i.test(s)) return "简";
+    return "";
+  },
+
   // 顯示用短名。languages / name / simpleName 只用嚟決定語言標籤(沿用 langCode)。
   displayTitle: function (name, languages, simpleName) {
     const raw = String(name == null ? "" : name);
     const decoded = this.decodeName(raw);
 
-    // 1) 去副檔名  2) 去網站/壓製組前綴  3) . 和 _ 變空格
+    // 1) 去副檔名  2) 去網站/壓製組前綴、廣告字幕組字句  3) . 和 _ 變空格
+    // 4) 去拆開成幾個 token 的 session id  5) 去重複下載的 (1) 尾綴
     const stem = this.clean(decoded.replace(/\s*\.(?:srt|ass|ssa|vtt|sub)\s*$/i, ""));
     const base = this.clean(
-      this.stripPrefixJunk(stem)
+      this.stripPrefixJunk(this.stripAdText(stem))
         .replace(/[._]+/g, " ")
         .replace(/[【】\[\]()（）{}<>]/g, " ")
+        .replace(/(?: |^)[A-Za-z0-9]{6,}(?=[ ])/g, function (m, offset, all) {
+          const word = m.trim();
+          return this.isSessionId(word) ? " " : m;
+        }.bind(this))
+        .replace(/[ ]\d{1,2}$/, " ")
     );
 
     const fallback = this.clean(base).slice(0, 60);
@@ -337,6 +439,17 @@ const subtitleSource = {
     const parts = base.split(/\s+/).filter(function (p) {
       return !!p;
     });
+
+    // 連續 2 個以上 id-like token 才算 session id(避免誤刪 Se7en 這種真片名)。
+    const idIdx = {};
+    for (let i = 0; i < parts.length; i++) {
+      if (!this.isIdLike(parts[i])) continue;
+      const prev = i > 0 && this.isIdLike(parts[i - 1]);
+      const next = i + 1 < parts.length && this.isIdLike(parts[i + 1]);
+      // 開頭全大寫+數字(VP7HE)幾乎一定係迅雷的 session id 前綴;Se7en 有細楷,唔會被誤刪。
+      const leadingId = i === 0 && /^[A-Z0-9]+$/.test(parts[i]);
+      if (prev || next || leadingId || this.isSessionId(parts[i])) idIdx[i] = true;
+    }
 
     const titleWords = [];
     let year = "";
@@ -378,6 +491,16 @@ const subtitleSource = {
         continue;
       }
 
+      // 開頭孤立數字是檔名重複下載的雜訊(「1 Oppenheimer…」、「(1)」),唔係片名。
+      // 句中的孤立數字(「DDP5.1」的 5 1 已經係 tech)一樣唔要。
+      if (/^\d{1,2}$/.test(p)) continue;
+
+      // 途中的 session id(冇喺 stripPrefixJunk 處理到的位置)。
+      if (idIdx[i]) continue;
+
+      // 未出現年份/集數之前的簡體/繁體標記(「[IAMX版]」「【简英双语】」)是標記,唔係片名。
+      if (/^[简簡繁]$/.test(p) || /[版组組]$/.test(p)) continue;
+
       const kind = this.tokenKind(p);
 
       if (kind === "tech") {
@@ -396,6 +519,9 @@ const subtitleSource = {
           continue;
         }
 
+        // 夾喺片名中間的中文語言標記(<片名>【简英双语】<英文片名>):略過,唔切斷片名。
+        if (this.isCjkLangToken(p) || this.isStrongLangToken(p)) continue;
+
         // 排喺片名最前面嘅語言標記(CHT-ENG.xxx、简体.xxx)係前綴,略過但唔當片名已結束;
         // 片名之後出現嘅先係真正的尾綴。
         if (!ended && !titleWords.length) continue;
@@ -412,15 +538,31 @@ const subtitleSource = {
       }
     }
 
-    // 去標題尾部的壓製組/站名:Movie-GROUP(全大寫或數字尾綴)、JUNK 字。
+    // 去標題尾部的壓製組/站名:Movie-GROUP(全大寫或數字尾綴)、JUNK 字、
+    // 以及 append 喺片名後、冇空格的中文附註(「SAMARITAN中英字幕」)。
     let guard = 0;
     while (titleWords.length > 1 && guard++ < 4) {
       const last = titleWords[titleWords.length - 1];
       const g = last.match(/^.+-(.+)$/);
+
       if (this.isJunkWord(last) || (g && /^[A-Z0-9]{2,}$/.test(g[1]))) {
         titleWords.pop();
         continue;
       }
+
+      if (/[㐀-鿿]/.test(last)) {
+        const trimmed = last.replace(
+          /(?:中英字幕|中文字幕|英文外挂|外挂中英字幕|外挂字幕|内嵌字幕|简英双语|简英雙語|简中|繁中|中字|中英|双语|雙語|\d{1,3}[pP]|字幕)+$|中英字幕.*$/,
+          ""
+        );
+
+        if (trimmed !== last) {
+          if (trimmed) titleWords[titleWords.length - 1] = trimmed;
+          else titleWords.pop();
+          continue;
+        }
+      }
+
       break;
     }
 
@@ -430,15 +572,16 @@ const subtitleSource = {
 
     if (!titleText) return fallback;
 
-    let code = this.langCode(languages, name, simpleName);
+    const tail = this.langSuffix(name) + " " + this.langSuffix(simpleName);
 
-    // langCode 的「en」也可能是中英雙語檔(例如尾綴 .zh-en):檔名尾有明確 zh 標記就當中文顯示。
-    // 只在顯示層調整,entry.language 同排序仍然用 langCode 的原結果。
-    if (code === "en") {
-      const tail = this.langSuffix(name) + " " + this.langSuffix(simpleName);
-      if (/\bzh(?:[-_](?:cn|sg|hans))?\b|\bchs\b|\bcht\b|简|繁|中字|中英/i.test(tail)) {
-        code = /\bcht\b|繁/i.test(tail) ? "zh-TW" : "zh-Hans";
-      }
+    // langCode 的「en」也可能是中英雙語檔(例如尾綴 .zh-en);只回籠統「zh」時,
+    // 檔名尾可能有 chs/繁体 這類明確標記。兩者都只在顯示層調整,
+    // entry.language 同排序仍然用 langCode 的原結果。
+    let code = this.langCode(languages, name, simpleName);
+    if (code === "zh" || code === "en") {
+      const shown = this.displayLangFromTail(tail);
+      if (shown === "繁") code = "zh-TW";
+      else if (shown === "简") code = "zh-Hans";
     }
 
     let langLabel = "";
@@ -907,7 +1050,8 @@ const subtitleSource = {
 
     const epOk = function (c) {
       if (!hasEp) return 0;
-      return self.matchesEpisode(c.title, season, episode) ? 0 : 1;
+      // 用原始檔名判斷集數:title 已經換成短名,唔可以攞嚟做過濾/排序的依據。
+      return self.matchesEpisode(c.rawName || c.title, season, episode) ? 0 : 1;
     };
 
     order.sort(function (a, b) {
