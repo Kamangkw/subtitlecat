@@ -3,7 +3,7 @@ const subtitleSource = {
     schema: 1,
     id: "thunder",
     name: "Thunder 迅雷",
-    version: "1.4.0",
+    version: "1.5.0",
     minimumHost: 1,
     domains: [
       "api-shoulei-ssl.xunlei.com",
@@ -29,6 +29,9 @@ const subtitleSource = {
 
   // 結果少於這個數目就值得再用檔名裡的英文名試一次(最多 2 個 query)
   MIN_RESULTS_BEFORE_FALLBACK: 3,
+
+  // 去重後最少要保留這麼多條,否則退回較寬鬆的去重。
+  MIN_DEDUPE_RESULTS: 5,
 
   MAX_RESULTS: 40,
 
@@ -83,7 +86,7 @@ const subtitleSource = {
     let r;
 
     try {
-      r = await $http.get(url, { headers: this.headers, timeout: 20000 });
+      r = await $http.get(url, { headers: this.headers, timeout: 4500 });
     } catch (e) {
       // prelude 已經用 SubtitleError 分類(例如 timeout / rateLimited)就照傳,唔好降級成 failed
       if (this.isError(e)) throw e;
@@ -119,6 +122,11 @@ const subtitleSource = {
     const s = String(text == null ? "" : text);
     if (!s) return "";
 
+    // 已知的非中文語言:韓/日/希臘/俄… 明確標記就要當「唔係中文」,唔可以跌落 zh。
+    if (/韩语|韓語|日语|日語|korean|japanese|greek|俄语|俄語|russian|法语|法語|french|德语|德語|german|泰语|泰語|thai|西班牙语|西班牙語|spanish|其他|未知语言|未知語言|unknown|other/i.test(s)) {
+      return "";
+    }
+
     if (/繁|繁体|繁體|\bcht\b|\btc\b|\bbig5\b|\bhant\b|\bhk\b|zh[ ._-]?(?:tw|hk)/i.test(s)) {
       return "zh-TW";
     }
@@ -129,9 +137,24 @@ const subtitleSource = {
 
     if (/\bchi\b/i.test(s)) return "zh-Hans";
 
-    if (/\beng\b|\benglish\b|\besub\b|\ben\b/i.test(s)) return "en";
+    // 中英/雙語:仍然係中文字幕,但唔算純簡或純繁。
+    if (/中英|双英|雙英|双语|雙語|双字|雙字/i.test(s)) return "zh";
+
+    if (/英语|英文|\beng\b|\benglish\b|\besub\b|\ben\b/i.test(s)) return "en";
 
     return "";
+  },
+
+  // simple_name 的格式是 `語言[格式]片名(年份)`:語言在開頭。
+  // 只取開頭那段語言前綴來判斷,避免把中文片名本身當成語言標記。
+  simpleNameLangPrefix: function (simpleName) {
+    const t = this.clean(simpleName);
+    if (!t) return "";
+
+    const m = t.match(/^([^\[\]【】()（）]{1,16}?)\s*[\[【]([^\]】]{0,16})[\]】]/);
+    if (!m) return "";
+
+    return this.clean(m[1] + " " + m[2]);
   },
 
   // 檔名尾綴(去掉副檔名後最後一兩個詞),只在這裡找語言標記。
@@ -149,18 +172,31 @@ const subtitleSource = {
   },
 
   // languages 陣列是主要證據,但實測很多時是 [""] 或語種標錯;
-  // 這時看 name / simple_name 檔名尾綴上的標記。陣列說中文就以陣列為準(中英雙語檔會同時含 en 字樣);
-  // 陣列只說英語但檔名有明確中文標記(chs/cht/繁体…)時,以檔名的中文標記為準。
+  // 這時看 name / simple_name 上的標記。陣列說中文(簡/繁)就以陣列為準;
+  // 檔名有明確中文標記(chs/cht/繁体…)時優先過陣列的 en/未知。
+  // 回傳值只會是 zh-TW / zh-Hans / zh / en 其中一個;真係完全未知時,
+  // 中文片名用籠統 "zh",純英文檔名用 "en"。
   langCode: function (langs, name, simpleName) {
     const arrMark = this.markLang([].concat(langs || []).join(" "));
-    const nameMark = this.markLang(this.langSuffix(name) + " " + this.langSuffix(simpleName));
+    const nameMark = this.markLang(
+      this.langSuffix(name) + " " +
+      this.langSuffix(simpleName) + " " +
+      this.simpleNameLangPrefix(simpleName)
+    );
 
-    if (arrMark === "zh-TW" || arrMark === "zh-Hans") return arrMark;
+    // 檔名的明確中文標記優先(陣列說英语但檔名 .chs → 以中文為準)。
     if (nameMark === "zh-TW" || nameMark === "zh-Hans") return nameMark;
-    if (arrMark) return arrMark;
-    if (nameMark) return nameMark;
+    if (arrMark === "zh-TW" || arrMark === "zh-Hans") return arrMark;
 
-    return "zh";
+    if (arrMark === "zh") return "zh";     // 中英/雙語
+    if (nameMark === "zh") return "zh";
+
+    if (arrMark === "en") return "en";
+    if (nameMark === "en") return "en";
+
+    // 真係未知:有中文片名就當中文,否則純英文字幕。
+    if (/[㐀-鿿]/.test(String(name == null ? "" : name))) return "zh";
+    return "en";
   },
 
   // ---- 短名 ----
@@ -199,20 +235,46 @@ const subtitleSource = {
     return !!t && this.AD_WORD.test(t);
   },
 
-  // 廣告/字幕組文字:出現就直接抽走,唔理位置(【SubCN字幕组 超越官翻！】、Pinyin、Zoom)。
+  // 廣告/字幕組文字:只可以在「括號片段內」或者「片名主體之後」抽走。
+  // 片名主體(年份之前的第一段)一個字都唔可以郁 —— 否則「翻译官」「美剧人生」這類真片名
+  // 會被廣告詞 strip 食爛(「翻译官」→「官」、「美剧人生」→「人生」)。
+  AD_TEXT_RE:
+    /pinyin|zoom|(?:中英)?(?:双字|雙字|中字)|字幕组|字幕組|字幕社|字幕屋|超越官翻[！!]?|特效字幕|全特效|臻享|精翻|自研|翻译AI大模型|大模型翻译|大模型|美剧|表现|翻译|字幕|推荐|推薦|首发|首發/gi,
+
   stripAdText: function (s) {
-    return this.clean(
-      String(s == null ? "" : s)
-        .replace(/pinyin/gi, " ")
-        .replace(/zoom/gi, " ")
-        .replace(/(?:中英)?(?:双字|雙字|中字)/g, " ")
-        .replace(/字幕组|字幕組|字幕社|字幕屋/g, " ")
-        .replace(/超越官翻[！!]?/g, " ")
-        .replace(/特效字幕|全特效|臻享|精翻|自研|翻译AI大模型|大模型翻译|大模型|美剧|表现|翻译/g, " ")
-        .replace(/字幕/g, " ")
-        .replace(/推荐|推薦|首发|首發/g, " ")
-        .replace(/[！!。]+/g, " ")
+    const text = String(s == null ? "" : s);
+
+    // 1) 括號片段內一律可以抽廣告詞(【SubCN字幕组 超越官翻！】、[Pinyin])。
+    let out = text.replace(
+      /([\[【(（])([^\]】)）]{0,120})([\]】)）])/g,
+      function (m, open, inner, close) {
+        const cleaned = inner.replace(this.AD_TEXT_RE, " ");
+        return open + cleaned + close;
+      }.bind(this)
     );
+
+    // 2) 片名主體之後(年份或畫質 token 之後)才抽廣告詞。
+    //    先切出片名主體:由開頭到第一個年份/畫質/集數 token 為止。
+    //    token 之間的分隔符可能是空白、. 或 _:用捕獲式 split 保留分隔符,
+    //    咁 head 就可以原樣拼返(唔會整爛 www.xxx.com 這種前綴)。
+    const segs = out.split(/([._\s]+)/);
+    let cut = segs.length;
+
+    for (let i = 0; i < segs.length; i += 2) {
+      const p = segs[i].replace(/^[\[【(（]/, "");
+      if (!p) continue;
+      if (this.isYearToken(p) || this.isEpisodeToken(p) || this.TECH_WORD.test(p)) {
+        cut = i;
+        break;
+      }
+    }
+
+    const head = segs.slice(0, cut).join("");
+    const tail = segs.slice(cut).join("");
+
+    out = this.clean(head) + " " + this.clean(tail.replace(this.AD_TEXT_RE, " "));
+
+    return this.clean(out.replace(/[！!。]+/g, " "));
   },
 
   isStrongLangToken: function (p) {
@@ -292,9 +354,171 @@ const subtitleSource = {
     return !!(p && /^(?:19|20)\d{2}(?:\b|$)/.test(p));
   },
 
-  // 集數 token:S01E01 / S01 / E01 / EP02 / 1x02 / 第2集 / [02]。
+  // 集數 token:S01E01 / S01E01E02 / S01E01-E03 / S01 / E01 / EP02 / 1x02 / 第2集 / [02] / 01 尾綴。
   isEpisodeToken: function (p) {
-    return !!(p && /^(?:S\d{1,2}[ ._-]?E\d{1,3}|S\d{1,2}|E\d{1,3}|EP?[ ._-]?\d{1,3}|\d{1,2}x\d{1,3}|第[0-9一二三四五六七八九十百]{1,4}[集期话話]|\[\d{1,2}\])$/i.test(p));
+    return !!(
+      p &&
+      /^(?:S\d{1,2}[ ._-]?E\d{1,3}(?:[ ._-]?(?:E|-E?)\d{1,3})*|S\d{1,2}|E\d{1,3}|EP?[ ._-]?\d{1,3}|\d{1,2}x\d{1,3}|第[0-9一二三四五六七八九十百]{1,4}[集期话話]|\[\d{1,2}\]|\d{1,3}-\d{1,3})$/i.test(p)
+    );
+  },
+
+  // 檔名裡有冇「明確的 season 標記」(S02 / Season 2 / 2x01)。
+  explicitSeason: function (name) {
+    const t = String(name == null ? "" : name);
+
+    let m = t.match(/\bS(\d{1,2})(?:[ ._-]?E\d{1,3}|\b)/i);
+    if (m) return this.toInt(m[1]);
+
+    m = t.match(/\bSeason[ ._-]?(\d{1,2})\b/i);
+    if (m) return this.toInt(m[1]);
+
+    m = t.match(/\b(\d{1,2})x\d{1,3}\b/i);
+    if (m) return this.toInt(m[1]);
+
+    return null;
+  },
+
+  // 由 SxxExx / SxxExxExx / SxxExx-Eyy / Sxx.Eyy / Exx 抽出集數。
+  // 回傳 { season, episodes:[...], loose:bool } 或 null。
+  parseEpisode: function (name) {
+    const t = String(name == null ? "" : name);
+    if (!t) return null;
+
+    // S01E01E02 / S01E01-E03 / S01E01.E02
+    let m = t.match(/\bS(\d{1,2})[ ._-]?E(\d{1,3})((?:[ ._-]?(?:E|-E?)\d{1,3})*)/i);
+    if (m) {
+      const season = this.toInt(m[1]);
+      const eps = [this.toInt(m[2])];
+      const rest = m[3] || "";
+      const re = /(?:E|-E?)(\d{1,3})/gi;
+      let mm;
+      while ((mm = re.exec(rest))) eps.push(this.toInt(mm[1]));
+
+      // 範圍 S01E01-E03:中間有 -
+      if (/^\s*-/.test(rest) && eps.length === 2 && eps[0] !== null && eps[1] !== null) {
+        const lo = Math.min(eps[0], eps[1]);
+        const hi = Math.max(eps[0], eps[1]);
+        const range = [];
+        for (let x = lo; x <= hi && x - lo < 20; x++) range.push(x);
+        return { season: season, episodes: range, loose: false };
+      }
+
+      return { season: season, episodes: eps, loose: false };
+    }
+
+    // S02.EP01 / S02-EP01
+    m = t.match(/\bS(\d{1,2})[ ._-]*EP?[ ._-]?0*(\d{1,3})(?!\d)/i);
+    if (m) return { season: this.toInt(m[1]), episodes: [this.toInt(m[2])], loose: false };
+
+    // Season 2 Episode 01 / Season.2.E01
+    m = t.match(/\bSeason[ ._-]?(\d{1,2})[ ._-]*(?:Episode|Ep?)[ ._-]?(\d{1,3})\b/i);
+    if (m) return { season: this.toInt(m[1]), episodes: [this.toInt(m[2])], loose: false };
+
+    // 1x02
+    m = t.match(/\b(\d{1,2})x(\d{1,3})\b/i);
+    if (m) return { season: this.toInt(m[1]), episodes: [this.toInt(m[2])], loose: false };
+
+    // 第2集
+    m = t.match(/第\s*(\d{1,3})\s*[集期话話]/);
+    if (m) return { season: null, episodes: [this.toInt(m[1])], loose: false };
+
+    // 第N集(中文數字)
+    m = t.match(/第\s*([一二三四五六七八九十]+)\s*[集期话話]/);
+    if (m) return { season: null, episodes: [this.cnNum(m[1])], loose: false };
+
+    // [02]
+    m = t.match(/\[(\d{1,2})\]/);
+    if (m) return { season: null, episodes: [this.toInt(m[1])], loose: false };
+
+    // 尾綴:三体-01 / 三体01 / 绝命毒师1-01(最後一段 1-01 當 season-episode)。
+    // 只看去掉副檔名的 stem,避免把 5.1 / 2.0 這類音軌版本號當集數。
+    const stem = this.clean(t.replace(/\.[A-Za-z0-9]{1,5}$/, ""));
+
+    m = stem.match(/(?:^|[-_\s㐀-鿿])(\d{1,2})-(\d{1,3})$/);
+    if (m) return { season: this.toInt(m[1]), episodes: [this.toInt(m[2])], loose: false };
+
+    // 三体-01 / 三体01:數字前面要係 - _ 空白 或中文字(唔可以係 . ,否則會撞 5.1)。
+    // 只認 2 位以上(01 / 001)的尾綴數字:單一個位數(流浪地球1)多數係片名本身,
+    // 唔可以當集數,否則電影會被誤判成 E01。
+    m = stem.match(/(?:^|[-_\s㐀-鿿])0*(\d{2,3})$/);
+    if (m) {
+      const n = this.toInt(m[1]);
+      // 避免把 2160 / 1080 這類畫質當集數
+      if (n !== null && n > 0 && n < 200) return { season: null, episodes: [n], loose: true };
+    }
+
+    // 寬鬆的 E02 / EP02
+    m = t.match(/\bEP?(?:[ ._-])?0*(\d{1,3})(?!\d)/i);
+    if (m) return { season: null, episodes: [this.toInt(m[1])], loose: true };
+
+    return null;
+  },
+
+  cnNum: function (s) {
+    const map = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+    const t = String(s == null ? "" : s);
+    if (!t) return null;
+    if (t === "十") return 10;
+    if (t[0] === "十") return 10 + (map[t[1]] || 0);
+    if (t.indexOf("十") > 0) {
+      const tens = map[t[0]] || 0;
+      const ones = t[2] ? map[t[2]] || 0 : 0;
+      return tens * 10 + ones;
+    }
+    return map[t] || null;
+  },
+
+  // 主副標題用 SxxExx / 第N集;寬鬆的 E02 / EP02 / 尾綴數字只在前者都不中時才用。
+  // 檔名有明確 season 標記(S02 / Season 2 / 2x01)時,season 一定要相符,
+  // 唔可以跌落 loose 分支放行錯季字幕。
+  matchesEpisode: function (name, season, episode) {
+    const s = this.toInt(season);
+    const e = this.toInt(episode);
+    const text = String(name == null ? "" : name);
+    if (!text || s === null || e === null) return false;
+
+    const parsed = this.parseEpisode(text);
+    if (!parsed) return false;
+
+    // 明確 season 標記:一定要相符
+    const explicit = this.explicitSeason(text);
+
+    if (parsed.season !== null) {
+      return parsed.season === s && parsed.episodes.indexOf(e) !== -1;
+    }
+
+    // 明確 season 標記(S02 / Season 2 / 2x01)但 parseEpisode 冇抓到 season:
+    // 代表檔名有 season 資訊但集數格式唔標準,唔可以跌落 loose 放行。
+    if (explicit !== null) return explicit === s && parsed.episodes.indexOf(e) !== -1;
+
+    // 冇 season 資訊:只要集數相符即可。
+    return parsed.episodes.indexOf(e) !== -1;
+  },
+
+  // 結果名有冇任何一種集數標記(SxxExx、1x02、EP02、第2集、[02]、尾綴 -01)。
+  // 同 matchesEpisode 唔同:呢個只問「有冇」,唔問「對唔對」。
+  // 用途係分辨「劇集結果」同「完全冇集數的電影結果」,唔可以太寬鬆,
+  // 否則電影檔名會被誤判成錯集而剔走。[02] 只認 1-2 位數字,避免 [720] / [1080] 這類畫質。
+  EPISODE_MARK:
+    /\bS\d{1,2}[ ._-]*E\d{1,3}(?:[ ._-]?(?:E|-E?)\d{1,3})*\b|\bSeason[ ._-]?\d{1,2}\b|\b\d{1,2}x\d{1,3}\b|\bEP?(?:[ ._-])?\d{1,3}(?!\d)|第\s*[0-9一二三四五六七八九十]+\s*[集期话話]|\[\d{1,2}\]/i,
+
+  hasEpisodeMark: function (name) {
+    const t = String(name == null ? "" : name);
+    if (!t) return false;
+    if (this.EPISODE_MARK.test(t)) return true;
+
+    // 尾綴集數:三体-01 / 三体01 / 绝命毒师1-01。
+    // 先剝走副檔名同技術詞(5.1 / 7.1 / 2160p),避免音軌/畫質被當集數。
+    const stem = this.clean(
+      t.replace(/\.[A-Za-z0-9]{1,5}$/, "")
+        .replace(/\b(?:DTS|TrueHD|AAC|DD|AC3|DDP|Atmos|MA)[ ._-]*\d(?:[ ._-]\d)?\b/gi, " ")
+        .replace(/\b\d{3,4}[pi]\b/gi, " ")
+    );
+
+    return (
+      /(?:^|[-_\s㐀-鿿])\d{1,2}-\d{1,3}$/.test(stem) ||
+      /(?:^|[-_\s㐀-鿿])0*\d{2,3}$/.test(stem)
+    );
   },
 
   // 網站/壓製組前綴,睇落似就唔要:[zmk.pw]、【YTS】、@someone、www.xxx.com。
@@ -410,6 +634,16 @@ const subtitleSource = {
     return "";
   },
 
+  // parts[i..] 有冇另一個 4 位年份 token(用嚟判斷開頭 1917/2012 係片名)。
+  hasLaterYear: function (parts, from) {
+    for (let i = from; i < parts.length; i++) {
+      if (/^(?:19|20)\d{2}$/.test(parts[i])) return true;
+      // 見到畫質/技術詞就代表年份已經過咗,唔再搵。
+      if (this.TECH_WORD.test(parts[i])) return false;
+    }
+    return false;
+  },
+
   // 顯示用短名。languages / name / simpleName 只用嚟決定語言標籤(沿用 langCode)。
   displayTitle: function (name, languages, simpleName) {
     const raw = String(name == null ? "" : name);
@@ -440,6 +674,12 @@ const subtitleSource = {
       return !!p;
     });
 
+    // [02] 這種方括號集數:上面已經把 [] 變成空格,所以先記住原始 stem 裡的方括號集數,
+    // 冇其他集數標記時就用它,保證 displayTitle 保留集數。
+    let bracketEp = "";
+    const bm = this.clean(decoded).match(/\[(\d{1,2})\]/);
+    if (bm) bracketEp = "E" + this.pad2(bm[1]);
+
     // 連續 2 個以上 id-like token 才算 session id(避免誤刪 Se7en 這種真片名)。
     const idIdx = {};
     for (let i = 0; i < parts.length; i++) {
@@ -460,6 +700,16 @@ const subtitleSource = {
       const p = parts[i];
 
       if (this.isYearToken(p)) {
+        // 片名本身含 4 位數字(1917 / 2012):第一個 token 就係 19xx/20xx,
+        // 而且後面仲有另一個年份時,第一個當片名保留,第二個才是年份。
+        const looksLikeTitleYear =
+          i === 0 && /^(?:19|20)\d{2}$/.test(p) && this.hasLaterYear(parts, i + 1);
+
+        if (looksLikeTitleYear) {
+          titleWords.push(p);
+          continue;
+        }
+
         if (!year) year = p.slice(0, 4);
         ended = true;
         continue;
@@ -475,9 +725,12 @@ const subtitleSource = {
           if (s && em) {
             ep = "S" + this.pad2(s[1]) + "E" + this.pad2(em[1]);
             i++;
-          } else if (/^S\d{1,2}/i.test(p)) {
-            const m = p.match(/^S(\d{1,2})[ ._-]?E(\d{1,3})$/i);
-            ep = m ? "S" + this.pad2(m[1]) + "E" + this.pad2(m[2]) : p.toUpperCase();
+          } else if (/^S\d{1,2}[ ._-]?E\d{1,3}(?:[ ._-]?(?:E|-E?)\d{1,3})*$/i.test(p)) {
+            // S01E01 / S01E01E02 / S01E01-E03:保留多集/範圍,唔好只取第一集。
+            const m = p.match(/^S(\d{1,2})[ ._-]?(E.*)$/i);
+            ep = "S" + this.pad2(m[1]) + m[2].replace(/[ ._]+/g, "").toUpperCase();
+          } else if (/^S\d{1,2}$/i.test(p)) {
+            ep = p.toUpperCase();
           } else if (/^\d{1,2}x\d{1,3}$/i.test(p)) {
             ep = p;
           } else if (/^EP?[ ._-]?\d{1,3}$/i.test(p)) {
@@ -491,9 +744,15 @@ const subtitleSource = {
         continue;
       }
 
-      // 開頭孤立數字是檔名重複下載的雜訊(「1 Oppenheimer…」、「(1)」),唔係片名。
-      // 句中的孤立數字(「DDP5.1」的 5 1 已經係 tech)一樣唔要。
-      if (/^\d{1,2}$/.test(p)) continue;
+      // 孤立數字:只刪「年份之前、且位於片名第一個詞之前」的重複下載雜訊
+      // (「1 Oppenheimer…」、「(1)」)。片名內部的數字(Toy Story 2、John Wick 4)
+      // 要保留 —— 否則續集編號會被當雜訊刪走。
+      if (/^\d{1,2}$/.test(p)) {
+        if (!year && !titleWords.length) continue;
+        if (ended) continue;
+        titleWords.push(p);
+        continue;
+      }
 
       // 途中的 session id(冇喺 stripPrefixJunk 處理到的位置)。
       if (idIdx[i]) continue;
@@ -568,6 +827,42 @@ const subtitleSource = {
 
     while (titleWords.length > 1 && this.isJunkWord(titleWords[0])) titleWords.shift();
 
+    // [02] 集數:上面 [] 已變成空格,可能被當成片名尾部的孤立數字。收回做集數。
+    if (bracketEp) {
+      const last = titleWords[titleWords.length - 1];
+      if (last && /^\d{1,2}$/.test(last) && "E" + this.pad2(last) === bracketEp) titleWords.pop();
+      if (!ep) ep = bracketEp;
+    }
+
+    // 其他尾綴集數(三体-01、第1集)如果上面冇抽到,用 parseEpisode 補返,
+    // 保證 displayTitle 保留集數。
+    if (!ep) {
+      const pe = this.parseEpisode(decoded);
+      if (pe && pe.episodes.length && pe.episodes[0] !== null) {
+        const n = pe.episodes[0];
+        ep = pe.season !== null ? "S" + this.pad2(pe.season) + "E" + this.pad2(n) : "E" + this.pad2(n);
+      }
+    }
+
+    // 尾綴集數(三体-01、绝命毒师1-01)如果留在片名尾,會同後面顯示的集數重複。
+    // 只有當尾段數字同 parseEpisode 抽到的集數一致時才剝走,唔會誤傷片名。
+    if (ep && titleWords.length >= 1) {
+      const last = titleWords[titleWords.length - 1];
+      const tm = last.match(/^(.*?)[-_.]?(\d{1,2})[-_.](\d{1,3})$/);
+      if (tm && tm[1]) {
+        const s2 = this.toInt(tm[2]);
+        const e2 = this.toInt(tm[3]);
+        if ((s2 === null || ep.indexOf("S" + this.pad2(s2)) !== -1) && ep.indexOf("E" + this.pad2(e2)) !== -1) {
+          titleWords[titleWords.length - 1] = tm[1];
+        }
+      } else {
+        const nm = last.match(/^(.*?[^\d])[-_.]?0*(\d{2,3})$/);
+        if (nm && nm[1] && ep.indexOf("E" + this.pad2(nm[2])) !== -1) {
+          titleWords[titleWords.length - 1] = nm[1].replace(/[-_.]+$/, "");
+        }
+      }
+    }
+
     const titleText = this.clean(titleWords.join(" "));
 
     if (!titleText) return fallback;
@@ -613,19 +908,70 @@ const subtitleSource = {
       });
   },
 
-  relevant: function (name, tokens, year) {
-    const lower = name.toLowerCase();
-    const noSpace = lower.replace(/\s+/g, "");
+  // simple_name 是 `語言[格式]片名(年份)` 格式:相關度只睇片名部分,
+  // 唔可以連「简体[SRT]」這種前綴一起比對。剝掉開頭的 `語言[格式]`。
+  stripSimpleNamePrefix: function (simpleName) {
+    const t = this.clean(simpleName);
+    if (!t) return "";
+    return this.clean(t.replace(/^[^\[\]【】()（）]{1,16}?\s*[\[【][^\]】]{0,16}[\]】]\s*/, ""));
+  },
 
-    for (let i = 0; i < tokens.length; i++) {
-      const t = tokens[i].toLowerCase();
-      if (lower.indexOf(t) === -1 && noSpace.indexOf(t.replace(/\s+/g, "")) === -1) {
-        return false;
+  relevant: function (name, tokens, year, alias) {
+    if (!tokens || !tokens.length) return true;
+
+    const cands = [String(name == null ? "" : name)];
+    const dec = this.decodeName(name);
+    if (dec !== cands[0]) cands.push(dec);
+
+    if (alias) {
+      const simple = this.stripSimpleNamePrefix(alias);
+      if (simple) cands.push(simple);
+    }
+
+    let hit = false;
+
+    for (let c = 0; c < cands.length && !hit; c++) {
+      const lower = cands[c].toLowerCase();
+      const noSpace = lower.replace(/\s+/g, "");
+      let all = true;
+
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i].toLowerCase();
+        if (lower.indexOf(t) === -1 && noSpace.indexOf(t.replace(/\s+/g, "")) === -1) {
+          all = false;
+          break;
+        }
+      }
+
+      if (all) hit = true;
+    }
+
+    // 英文 tokens 對中文檔名:API 自己回的 simple_name 帶中文片名,
+    // 而檔名本身又含這個中文片名(「[DBD-Raws][奥本海默]…」)時,同一套片無疑。
+    // simple_name 冇 `語言[格式]` 前綴(即只係原始檔名)時唔用,避免自己同自己比對。
+    const simpleTitle = alias ? this.stripSimpleNamePrefix(alias) : "";
+
+    if (!hit && simpleTitle && simpleTitle !== this.clean(name)) {
+      const aliasTitle = this.clean(
+        simpleTitle
+          .replace(/[（(]\s*(?:19|20)\d{2}\s*[)）]\s*$/, "")
+          .replace(/[\[\]【】()（）]/g, " ")
+      );
+
+      if (aliasTitle.length >= 2) {
+        const plainName = String(name == null ? "" : name).replace(/[._\-+\[\]【】()（）]/g, "").toLowerCase();
+        const plainAlias = aliasTitle.replace(/\s+/g, "").toLowerCase();
+        if (plainName.indexOf(plainAlias) !== -1) hit = true;
       }
     }
 
+    if (!hit) return false;
+
     if (year !== null && year !== undefined) {
-      const found = name.match(/\b(?:19|20)\d{2}\b/g) || [];
+      let found = String(name == null ? "" : name).match(/\b(?:19|20)\d{2}\b/g) || [];
+      if (!found.length && alias) {
+        found = this.stripSimpleNamePrefix(alias).match(/\b(?:19|20)\d{2}\b/g) || [];
+      }
       if (found.length) {
         let ok = false;
         for (let i = 0; i < found.length; i++) {
@@ -639,37 +985,6 @@ const subtitleSource = {
     }
 
     return true;
-  },
-
-  // 主副標題用 SxxExx / 第N集;寬鬆的 E02 / EP02 只在前者都不中時才用,且要有字詞邊界。
-  matchesEpisode: function (name, season, episode) {
-    const s = String(season);
-    const e = String(episode);
-    const text = String(name == null ? "" : name);
-    if (!text) return false;
-
-    const strict = [
-      new RegExp("\\bS0*" + s + "[ ._-]*E0*" + e + "(?!\\d)", "i"),
-      new RegExp("第\\s*0*" + e + "\\s*[集期话話]", "i")
-    ];
-
-    for (let i = 0; i < strict.length; i++) {
-      if (strict[i].test(text)) return true;
-    }
-
-    const loose = new RegExp("\\bEP?(?:[ ._-])?0*" + e + "(?!\\d)", "i");
-    return loose.test(text);
-  },
-
-  // 結果名有冇任何一種集數標記(SxxExx、1x02、EP02、第2集、[02])。
-  // 同 matchesEpisode 唔同:呢個只問「有冇」,唔問「對唔對」。
-  // 用途係分辨「劇集結果」同「完全冇集數的電影結果」,唔可以太寬鬆,
-  // 否則電影檔名會被誤判成錯集而剔走。[02] 只認 1-2 位數字,避免 [720] / [1080] 這類畫質。
-  EPISODE_MARK:
-    /\bS\d{1,2}[ ._-]*E\d{1,3}\b|\b\d{1,2}x\d{1,3}\b|\bEP?(?:[ ._-])?\d{1,3}(?!\d)|第\s*\d{1,3}\s*[集期话話]|\[\d{1,2}\]/i,
-
-  hasEpisodeMark: function (name) {
-    return this.EPISODE_MARK.test(String(name == null ? "" : name));
   },
 
   // 從一段名字(本地檔名,或 API 回的 name / simple_name)抽出英文/羅馬字片名。
@@ -834,8 +1149,8 @@ const subtitleSource = {
       const name = this.clean(it.name || it.extra_name || "");
       if (!name) continue;
 
-      // 相關度:片名每個字詞都要出現在檔名裡
-      if (tokens.length && !this.relevant(name, tokens, year)) continue;
+      // 相關度:片名每個字詞都要出現在 name / decodeName(name) / simple_name 任何一個。
+      if (tokens.length && !this.relevant(name, tokens, year, it.simple_name)) continue;
 
       // 集數:有 season + episode 時,檔名要帶對應集數。
       // relaxEpisode 模式下,完全冇集數標記的結果當電影字幕保留,但排在後面。
@@ -851,27 +1166,64 @@ const subtitleSource = {
         }
       }
 
-      if (seen[link]) continue;
-      seen[link] = true;
+      // 去重:normalize(rawName) + ext + language。同一個字幕重複上架很多,
+      // 但唔可以令結果少過 MIN_RESULTS;太薄時退回「只對完全相同 rawName 去重」。
+      const language = this.langCode(it.languages, name, it.simple_name);
+      const normKey = this.clean(name).toLowerCase() + "|" + ext + "|" + language;
+      const rawKey = this.clean(name).toLowerCase();
 
       const entry = {
         id: String(link),
         title: this.displayTitle(name, it.languages, it.simple_name),
         rawName: name,
-        language: this.langCode(it.languages, name, it.simple_name),
+        language: language,
         format: ext,
         forced: false,
         hearingImpaired: false,
-        season: hasEp ? season : null,
-        episode: hasEp ? episode : null,
-        url: String(link)
+        // relax 保留的「冇集數標記」結果唔應該帶住 hint 的 season/episode。
+        season: hasEp && !isRelaxed ? season : null,
+        episode: hasEp && !isRelaxed ? episode : null,
+        url: String(link),
+        _normKey: normKey,
+        _rawKey: rawKey
       };
 
       if (isRelaxed) relaxed.push(entry);
       else results.push(entry);
     }
 
-    return results.concat(relaxed);
+    const all = results.concat(relaxed);
+
+    const dedupe = function (keyFn) {
+      const out = [];
+      const s = {};
+      for (let i = 0; i < all.length; i++) {
+        const k = keyFn(all[i]);
+        if (s[k]) continue;
+        s[k] = true;
+        out.push(all[i]);
+      }
+      return out;
+    };
+
+    let kept = dedupe(function (e) {
+      return e._normKey;
+    });
+
+    // 唔可以令去重後結果少過 5 條:太薄就只對完全相同 rawName 去重。
+    if (kept.length < this.MIN_DEDUPE_RESULTS) {
+      const loose = dedupe(function (e) {
+        return e._rawKey;
+      });
+      if (loose.length > kept.length) kept = loose;
+    }
+
+    for (let i = 0; i < kept.length; i++) {
+      delete kept[i]._normKey;
+      delete kept[i]._rawKey;
+    }
+
+    return kept;
   },
 
   // 一個 query 的完整流程:請求 -> filterList。
@@ -934,6 +1286,9 @@ const subtitleSource = {
     // 總 query 數硬上限(中文片名 + 最多一個英文退搜)。prelude 每次 call 有時間預算,
     // TV 上慢,所以寧可少打一次也不超支。
     const MAX_QUERIES = 2;
+    // 內部 deadline:第一個 query 已經用掉大半時間,就唔再開第二個 query。
+    const DEADLINE_MS = 3500;
+    const startedAt = Date.now();
     let queries = 0;
     let results = [];
     let firstError = null;
@@ -948,12 +1303,35 @@ const subtitleSource = {
       firstError = e;
     }
 
-    // 只在結果太少(或第一個 query 就失敗)時才退搜,避免多餘請求。
-    const thin = firstError !== null || results.length < this.MIN_RESULTS_BEFORE_FALLBACK;
+    // 認證/限流/封鎖/不相容:打第二次都唔會好,直接拋出,唔浪費時間。
+    if (firstError && this.isError(firstError)) {
+      const kind = firstError.kind;
+      if (
+        kind === "authRequired" ||
+        kind === "authExpired" ||
+        kind === "rateLimited" ||
+        kind === "blocked" ||
+        kind === "incompatible"
+      ) {
+        throw firstError;
+      }
+    }
+
+    // 只在第一個 query timeout/failed/noResults,或者成功但結果太少時才退搜。
+    let thin = false;
+    if (firstError) {
+      thin = !this.isError(firstError) || ["timeout", "failed", "noResults"].indexOf(firstError.kind) !== -1;
+    } else {
+      thin = results.length < this.MIN_RESULTS_BEFORE_FALLBACK;
+    }
+
+    const pastDeadline = function () {
+      return Date.now() - startedAt >= DEADLINE_MS;
+    };
 
     let usedQuery = "";
 
-    if (thin && queries < MAX_QUERIES) {
+    if (thin && queries < MAX_QUERIES && !pastDeadline()) {
       if (hasEp) {
         // 電影被帶上集數時(hint 有 season/episode,但實際上是電影):
         // 打 `name=<片名> SxxExx` 迅雷幾乎冇料到,而且集數過濾會把電影字幕全剔走。
