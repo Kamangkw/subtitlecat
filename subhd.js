@@ -3,7 +3,7 @@ const subtitleSource = {
     schema: 1,
     id: "thunder",
     name: "Thunder 迅雷",
-    version: "1.1.0",
+    version: "1.2.0",
     minimumHost: 1,
     domains: [
       "api-shoulei-ssl.xunlei.com",
@@ -230,14 +230,37 @@ const subtitleSource = {
     return loose.test(text);
   },
 
-  // 從檔名抽出英文/羅馬字片名(只用檔名本身有的字,不自行幻想別名)。
-  // 集數碼(S01E01 / 1x02)同畫質/來源標籤都算片名結束。
-  englishFromFileName: function (fileName, title) {
-    const raw = this.clean(fileName);
-    if (!raw || !/[A-Za-z]/.test(raw)) return "";
+  // 從一段名字(本地檔名,或 API 回的 name / simple_name)抽出英文/羅馬字片名。
+  // 只用字串本身有的字,不自行幻想別名;年份、集數碼(S01E01 / 1x02)、
+  // 畫質/來源標籤都算片名結束。API 偶爾回 URI 編碼過的名字,先解回原文。
+  englishFromName: function (name, title) {
+    let raw = this.clean(name);
+    if (!raw) return "";
 
-    const stem = raw.replace(/\.[A-Za-z0-9]{1,5}$/, "");
-    const parts = stem.replace(/[._]+/g, " ").replace(/\s+/g, " ").trim().split(" ");
+    if (/%[0-9A-Fa-f]{2}/.test(raw)) {
+      const before = raw;
+      try {
+        raw = decodeURIComponent(raw);
+      } catch (e) {
+        raw = before;
+      }
+      // 解不掉的殘留 %XX 直接當分隔符,至少保住英文部分
+      raw = raw.replace(/%[0-9A-Fa-f]{2}/g, " ");
+    }
+
+    if (!/[A-Za-z]/.test(raw)) return "";
+
+    const stem = raw
+      .replace(/\.[A-Za-z0-9]{1,5}$/, "") // 副檔名
+      .replace(/\[[^\]]*\]|【[^】]*】/g, " ") // [zmk.pw] / [YTS.GG - YTS.BZ] 這類站名/壓制組
+      .replace(/[._]+/g, " ")
+      .replace(/[(){}<>~+&|\\/,;:'"!?@#$%^*=]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (!stem) return "";
+
+    const parts = stem.split(" ");
     const out = [];
 
     for (let i = 0; i < parts.length; i++) {
@@ -266,7 +289,75 @@ const subtitleSource = {
     return q;
   },
 
-  // 一個 query 的完整流程:請求 -> 格式/相關度/集數過濾 -> 去重 -> 排序
+  englishFromFileName: function (fileName, title) {
+    return this.englishFromName(fileName, title);
+  },
+
+  // 亂名/站名清單:這些字不算是片名的一部分。
+  JUNK_WORDS: {
+    yts: 1, yify: 1, gg: 1, bz: 1, www: 1, com: 1, net: 1, org: 1, pw: 1,
+    zmk: 1, chs: 1, cht: 1, chi: 1, eng: 1, sub: 1, subs: 1, srt: 1, ass: 1,
+    track: 1, tmdbid: 1, proper: 1, repack: 1
+  },
+
+  // 由 API 回傳的英文名抽候選 query 時,要比數字體檔名更嚴格:
+  // 至少 2 個字詞(或者一個 ≥5 字母的單字,例如 Oppenheimer),
+  // 其中至少 2 個是有意義的字,避免抽出 "YTS GG" 這種垃圾 query。
+  usableEnglish: function (q) {
+    const words = this.clean(q).split(/\s+/).filter(function (w) {
+      return !!w;
+    });
+    if (!words.length) return false;
+
+    const alpha = this.clean(q).replace(/[^A-Za-z]/g, "");
+    if (alpha.length < 3) return false;
+
+    const first = words[0].replace(/[^A-Za-z]/g, "");
+    if (first.length < 2) return false;
+
+    let real = 0;
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i].toLowerCase().replace(/[^a-z]/g, "");
+      if (w && w.length >= 2 && !this.JUNK_WORDS[w]) real++;
+    }
+
+    if (words.length >= 2) return real >= 2;
+    return alpha.length >= 5 && real === 1;
+  },
+
+  // 從 API 自己回的原始 list 抽一個英文 query(即所謂第三條退搜路徑)。
+  // 中文片名常常只搜回英文檔名(languages 也是空),舊版要求中文每個字詞都出現在
+  // 檔名裡,結果全被剔走。這裡改為信任 API:它回了什麼英文名,就用那個名字再搜。
+  // 逐條看 name / simple_name,取第一條合格的;同一個名字不重複用。
+  englishFromList: function (list, title) {
+    if (!Array.isArray(list)) return "";
+
+    const seen = {};
+
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (!it) continue;
+
+      const names = [it.name, it.simple_name];
+
+      for (let j = 0; j < names.length; j++) {
+        const cand = this.englishFromName(names[j], title);
+        if (!cand) continue;
+        if (!this.usableEnglish(cand)) continue;
+
+        const norm = cand.replace(/\s+/g, "").toLowerCase();
+        if (seen[norm]) continue;
+        seen[norm] = true;
+
+        return cand;
+      }
+    }
+
+    return "";
+  },
+
+  // 一個 query 的完整流程:請求 -> 格式/相關度/集數過濾 -> 去重 -> 排序。
+  // 同時回傳 API 的原始 list:退搜要由它抽英文名,重用同一次回應,不重複打網絡。
   runQuery: async function (query, opts) {
     const url = this.api + "?name=" + encodeURIComponent(query);
     const json = await this.getJSON(url);
@@ -328,7 +419,7 @@ const subtitleSource = {
       });
     }
 
-    return results;
+    return { results: results, list: list };
   },
 
   mergeResults: function (primary, secondary) {
@@ -368,39 +459,56 @@ const subtitleSource = {
 
     const query = this.buildQuery(title, hasEp ? season : null, hasEp ? episode : null);
 
+    // 總 query 數硬上限(中文片名 + 最多一個英文退搜)。prelude 每次 call 有時間預算,
+    // TV 上慢,所以寧可少打一次也不超支。
+    const MAX_QUERIES = 2;
+    let queries = 0;
     let results = [];
     let firstError = null;
+    let firstList = null;
 
+    queries++;
     try {
-      results = await this.runQuery(query, opts);
+      const first = await this.runQuery(query, opts);
+      results = first.results;
+      firstList = first.list;
     } catch (e) {
       firstError = e;
     }
 
-    // 中文片名在這個 API 常常搜不到(或只回無關的東西):
-    // 結果太少或全部被過濾掉時,用檔名裡的英文名再搜一次。最多 2 個 query,不自行幻想別名。
-    const english = this.englishFromFileName(hint.fileName, title);
-    const needFallback =
-      !!english &&
-      (firstError !== null || results.length < this.MIN_RESULTS_BEFORE_FALLBACK);
+    // 只在結果太少(或第一個 query 就失敗)時才退搜,避免多餘請求。
+    const thin = firstError !== null || results.length < this.MIN_RESULTS_BEFORE_FALLBACK;
 
-    if (needFallback) {
-      const altOpts = {
-        tokens: this.tokensOf(english),
-        year: year,
-        hasEp: hasEp,
-        season: season,
-        episode: episode
-      };
+    let usedQuery = "";
 
-      try {
-        const alt = await this.runQuery(
-          this.buildQuery(english, hasEp ? season : null, hasEp ? episode : null),
-          altOpts
-        );
-        if (alt.length) results = this.mergeResults(alt, results);
-      } catch (e) {
-        if (!firstError) firstError = e;
+    if (thin && queries < MAX_QUERIES) {
+      // 第一條退搜:檔名裡的英文名(手機/桌面 hint 才有 fileName)。
+      let english = this.englishFromFileName(hint.fileName, title);
+
+      // 第三條退搜路徑:TV 的 hint 沒有 fileName,而中文片名又被相關度過濾剔光。
+      // 這時改用 API 自己回的原始 list 抽英文名 —— API 明明回了 32 條英文檔名。
+      if (!english) english = this.englishFromList(firstList, title);
+
+      if (english) {
+        const altOpts = {
+          tokens: this.tokensOf(english),
+          year: year,
+          hasEp: hasEp,
+          season: season,
+          episode: episode
+        };
+
+        queries++;
+        try {
+          const alt = await this.runQuery(
+            this.buildQuery(english, hasEp ? season : null, hasEp ? episode : null),
+            altOpts
+          );
+          usedQuery = english;
+          if (alt.results.length) results = this.mergeResults(alt.results, results);
+        } catch (e) {
+          if (!firstError) firstError = e;
+        }
       }
     }
 
@@ -409,7 +517,7 @@ const subtitleSource = {
       throw new SubtitleError(
         "noResults",
         "迅雷 找不到「" + title + "」的字幕" +
-          (english ? "(已再用檔名英文名「" + english + "」搜尋)" : "")
+          (usedQuery ? "(已再用「" + usedQuery + "」搜尋)" : "")
       );
     }
 
