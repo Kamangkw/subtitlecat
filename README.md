@@ -5,7 +5,7 @@
 | 檔案 | 來源 | 需要 |
 |---|---|---|
 | `subtitlecat.js` | SubtitleCat | — |
-| `subhd.js` | 迅雷字幕 (SubHD 介面) | — |
+| `thunder.js` | 迅雷字幕 (Thunder) | — |
 | `subdl.js` | SubDL | API Key（subdl.com › 個人資料，免費 2000 次／日） |
 
 ## 導入
