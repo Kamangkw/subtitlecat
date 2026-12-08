@@ -34,7 +34,10 @@ function bcp47(code, lang, release) {
 }
 
 function clean(text) {
-    return String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    return String(text == null ? '' : text)
+        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ')
+        .replace(/\s+/g, ' ').trim();
 }
 
 const subtitleSource = {
@@ -105,14 +108,12 @@ const subtitleSource = {
             base.episode_number = Number(hint.episode);
         }
 
-        // 先用档名问（最准），档名没有才用片名。
+        // 每个语言先问档名（对版本最准）；该语言回空就问片名（中文名的片用中文档名问会回空）。
         const answers = [];
         for (const language of asks) {
             const byFile = file ? await request(Object.assign({ file_name: file, languages: language }, base)) : [];
             answers.push(byFile);
-        }
-        if (answers.every((list) => list.length === 0) && title) {
-            for (const language of asks) {
+            if (byFile.length === 0 && title) {
                 answers.push(await request(Object.assign({ film_name: title, languages: language }, base)));
             }
         }
